@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { defaultIdFromDir, sanitizeId, startTunnel } from '@virun/core';
 import { readRuns, registerRun } from './runs';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const DEFAULT_RELAY = 'wss://relay.run.vishota.com';
 /* «Appropriate Legal Notices» по GPL-3.0 (UD-051): автор, отсутствие гарантии,
  * право распространять на условиях лицензии и где читать её текст. Показываются
@@ -43,6 +43,10 @@ options
                       page HTML and signalling, a visitor without a direct
                       connection gets nothing (default: the server is the
                       fallback when no direct connection is possible)
+  --no-proxy          the server only introduces visitors to this machine
+                      (signalling); none of your data passes through it, not
+                      even pages. For sensitive data: a visitor who cannot
+                      connect directly gets an explanation and nothing else
   -y, --yes           skip the security notice
   -h, --help          show this help
 
@@ -94,6 +98,7 @@ interface CliArgs {
   p2p: boolean;
   hidden: boolean;
   fallback: boolean;
+  proxy: boolean;
   yes: boolean;
   help: boolean;
 }
@@ -101,7 +106,7 @@ interface CliArgs {
 class ArgError extends Error {}
 
 function parseArgs(argv: string[]): CliArgs {
-  const out: CliArgs = { rewriteHost: true, p2p: true, hidden: false, fallback: true, yes: false, help: false };
+  const out: CliArgs = { rewriteHost: true, p2p: true, hidden: false, fallback: true, proxy: true, yes: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i];
     let inline: string | undefined;
@@ -123,6 +128,7 @@ function parseArgs(argv: string[]): CliArgs {
     else if (a === '--no-p2p') out.p2p = false;
     else if (a === '--hidden') out.hidden = true;
     else if (a === '--no-fallback') out.fallback = false;
+    else if (a === '--no-proxy') out.proxy = false;
     else if (a === '-p' || a === '--port') out.port = Number(value());
     else if (a === '-s' || a === '--sub') out.sub = value();
     else if (a === '-r' || a === '--relay') out.relay = value();
@@ -210,7 +216,11 @@ function listRuns(): void {
       `     traffic  ${r.requests} request${r.requests === 1 ? '' : 's'}   ${fmtBytes(r.bytesIn)} in   ${fmtBytes(r.bytesOut)} out` +
         (r.lastRequestAt ? `   last ${fmtDuration(Date.now() - r.lastRequestAt)} ago` : '')
     );
-    console.log(`     mode     p2p ${r.p2p ? 'on' : 'off'}   relay fallback ${r.fallback ? 'on' : 'off'}`);
+    console.log(
+      `     mode     p2p ${r.p2p ? 'on' : 'off'}   ` +
+        // записи клиента 0.5.0 поля не имеют: тогда релей переносил трафик
+        (r.proxy === false ? 'relay signalling only (--no-proxy)' : `relay fallback ${r.fallback ? 'on' : 'off'}`)
+    );
   }
 }
 
@@ -248,6 +258,10 @@ function main(): void {
     process.stderr.write('error: -p must be a port number (1-65535)\n');
     process.exit(1);
   }
+  if (!args.proxy && !args.p2p) {
+    process.stderr.write('error: --no-proxy needs the direct channel: with --no-p2p visitors would have no way to reach this machine\n');
+    process.exit(1);
+  }
   const id = args.sub !== undefined ? sanitizeId(args.sub) : defaultIdFromDir(process.cwd());
   if (!id) {
     process.stderr.write(`error: "${args.sub}" is not a valid subdomain (use a-z, 0-9, -)\n`);
@@ -269,7 +283,9 @@ function main(): void {
     `  host     ${args.rewriteHost ? `rewrite: the app sees localhost:${args.port}` : 'public: the app sees the real Host header'}${args.rewriteHost ? ' (off: --no-rewrite-host)' : ''}`
   );
   console.log(`  p2p      ${args.p2p ? 'on (browsers connect to this machine directly; off: --no-p2p)' : 'off (--no-p2p): all traffic via relay'}`);
-  if (!args.fallback) {
+  if (!args.proxy) {
+    console.log('  server   signalling only (--no-proxy): none of your data passes through it');
+  } else if (!args.fallback) {
     console.log('  relay    off (--no-fallback): visitors need a direct connection; the server carries only page HTML and signalling');
   }
   const page = publicPage(relay);
@@ -296,9 +312,12 @@ function main(): void {
     p2p: args.p2p,
     hidden: args.hidden,
     fallback: args.fallback,
+    proxy: args.proxy,
     version: VERSION,
     ...(token ? { token } : {}),
   });
+  // предупреждения релея о режиме туннеля (например, релей не знает --no-proxy)
+  t.on('notice', (message) => console.log(`  ! ${message}`));
 
   // реестр запущенных туннелей на этом устройстве — для `virunx list`
   const stats = { requests: 0, bytesIn: 0, bytesOut: 0, lastRequestAt: 0 };
@@ -316,6 +335,7 @@ function main(): void {
           relay,
           p2p: args.p2p,
           fallback: args.fallback,
+          proxy: args.proxy,
           hidden: args.hidden,
           startedAt: Date.now(),
         },
@@ -323,7 +343,11 @@ function main(): void {
       );
     }
     if (args.p2p && !t.p2pAvailable) {
-      console.log('  ! p2p engine (node-datachannel) did not load: all traffic goes via the relay');
+      console.log(
+        args.proxy
+          ? '  ! p2p engine (node-datachannel) did not load: all traffic goes via the relay'
+          : '  ! p2p engine (node-datachannel) did not load: with --no-proxy visitors cannot reach this machine at all'
+      );
     }
     console.log('  press Ctrl+C to stop');
     console.log();

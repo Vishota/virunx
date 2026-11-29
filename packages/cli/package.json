@@ -1,6 +1,6 @@
 {
   "name": "virunx",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "expose a local port behind a public link (virun tunnel CLI)",
   "license": "GPL-3.0-only",
   "author": "Vishota",
