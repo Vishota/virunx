@@ -8,7 +8,7 @@ npx virunx -p 3000
 ```
 
 ```
-virunx 0.5.0
+virunx 0.5.1
   legal    Copyright (C) 2026 Vishota — https://run.vishota.com
            GPL-3.0-only, no warranty: free software, free to redistribute under its
            conditions; the text: virunx license
@@ -16,7 +16,7 @@ virunx 0.5.0
   target   myapp.run.vishota.com -> localhost:3000
   host     rewrite: the app sees localhost:3000 (off: --no-rewrite-host)
   p2p      on (browsers connect to this machine directly; off: --no-p2p)
-  list     public: listed on the public page of run.vishota.com (--hidden to opt out)
+  list     public: listed on run.vishota.com (--hidden to opt out)
   token    not set (open relay)
 
   live     https://myapp.run.vishota.com
@@ -44,13 +44,14 @@ the relay:
 | --- | --- |
 | page assets, `fetch`/XHR, SSE responses | direct |
 | websockets to the tunnel's own host (HMR, app sockets) | direct |
-| HTML documents, non-browser clients, direct connection impossible | relay |
+| HTML pages, non-browser clients, direct connection impossible | relay |
 
 A direct connection is impossible when both sides sit behind symmetric NAT or
 UDP is blocked; the page then falls back to the relay by itself. To keep the
 relay out entirely, start with `--no-fallback`: the relay then carries only
 what boots the direct channel, and a visitor who cannot connect directly gets
-nothing.
+nothing. For sensitive data there is `--no-proxy`: the server only introduces
+the visitor to this machine — none of your data crosses it, not even pages.
 
 ## Options
 
@@ -59,6 +60,7 @@ virunx -p 3000                          # subdomain = project name (package.json
 virunx -p 5173 -s myapp                 # pick the subdomain yourself
 virunx -p 8000 -r wss://relay.example.com   # use your own relay
 virunx -t <token> -p 3000               # when the relay requires a token
+virunx -p 3000 --no-proxy               # for sensitive data: the server carries nothing
 ```
 
 | flag | meaning |
@@ -71,6 +73,7 @@ virunx -t <token> -p 3000               # when the relay requires a token
 | `--no-p2p` | relay all visitor traffic; no direct connections |
 | `--hidden` | do not list the tunnel on the relay's public page (it is still counted in the totals) |
 | `--no-fallback` | never serve visitors through the relay |
+| `--no-proxy` | the server only introduces visitors to this machine; none of your data crosses it, not even pages. A visitor who cannot connect directly gets an explanation. Needs a direct channel, so it is refused with `--no-p2p` |
 | `-y, --yes` | skip the security notice |
 
 Stop with `Ctrl+C`.
@@ -82,12 +85,12 @@ local port, uptime, traffic and mode:
 
 ```
 $ virunx list
-virunx 0.5.0 — 2 tunnels running on this device
+virunx 0.5.1 — 2 tunnels running on this device
 
   myapp
      link     https://myapp.run.vishota.com
      target   localhost:3000
-     up       12m 4s   pid 41842   virunx 0.5.0
+     up       12m 4s   pid 41842   virunx 0.5.1
      traffic  213 requests   1.2MB in   38.4MB out   last 3s ago
      mode     p2p on   relay fallback on
 ```
@@ -119,7 +122,8 @@ export default defineConfig({ server: { allowedHosts: ['.run.vishota.com'] } })
 - **The relay sees what crosses it.** That is the HTML pages and everything a
   visitor loads when the direct connection is impossible. Direct traffic never
   passes through the relay; the client only reports its byte totals for the
-  public counters.
+  public counters. With `--no-proxy` nothing of the app crosses the server at
+  all.
 - **The URL never changes.** The tunnel adds no query parameters and rewrites
   no paths; its own metadata travels in `x-virun-*` headers, which never reach
   the app.
@@ -128,10 +132,14 @@ export default defineConfig({ server: { allowedHosts: ['.run.vishota.com'] } })
 
 ## For visitors
 
-The first visit to a tunnel installs a small Service Worker and reloads the
-page once; from then on the browser fetches from this machine directly. A
-visitor needs a current browser with JavaScript on. `window.virunx` in the
-visitor's console shows the state of the channel.
+The first visit opens a light connecting screen — «virunx · Соединяем…» — and
+shows the page under its own address as soon as it arrives, while the browser
+connects to this machine directly for everything the page loads; with
+`--no-proxy` the page itself waits for that connection. When no direct
+connection appears, the screen — or a notice on the page — says why. With
+`--no-p2p` the screen appears once per browser session and says that the data
+crosses the server. A visitor needs a current browser with JavaScript on.
+`window.virunx` in the visitor's console shows the state of the channel.
 
 ## Sources
 
