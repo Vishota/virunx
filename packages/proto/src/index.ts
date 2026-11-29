@@ -74,6 +74,10 @@ export type HelloMsg = {
   /** не ходить через релей (UD-44): через VPS остаются только HTML-страницы,
    *  служебные скрипты и сигналинг; остальное — напрямую или никак */
   fallback?: boolean;
+  /** релей ничего не проксирует (0.5.1+, UD-054): только знакомит браузер с
+   *  машиной владельца (signaling) и отдаёт страницу-заставку. Данные
+   *  приложения через релей не идут вовсе — включая HTML. Включает fallback: false */
+  proxy?: boolean;
   /** клиент умеет мост кук (0.5.0+): релей даёт ключ, им клиент распечатывает
    *  cookie-заголовок прямых запросов страницы (UD-45) */
   cookieBridge?: boolean;
@@ -98,6 +102,9 @@ export type OkMsg = {
   iceServers?: string[];
   /** base64 ключа AES-256-GCM моста кук — на одну жизнь подключения (UD-45) */
   cookieKey?: string;
+  /** релей подтвердил режим: false — ничего не проксирует (hello.proxy: false).
+   *  Старый релей поля не шлёт: тогда HTML-страницы через него идут (UD-054) */
+  proxy?: boolean;
 };
 
 export type ErrCode =
@@ -182,6 +189,14 @@ export type P2pResultMsg = {
   sameIp?: boolean;
 };
 
+/** relay -> client: страницы туннеля остались без прямого канала по вине самого
+ *  приложения — владелец узнаёт строкой в консоли, а не по журналу релея.
+ *  reason: policy — политика документа не пускает скрипт этого origin (одни
+ *  хэши, чужие адреса); encoding — приложение сжало HTML, хотя релей просил
+ *  без сжатия. count — сколько таких страниц с начала работы туннеля.
+ *  Адресов посетителей в отчёте нет (UD-055) */
+export type P2pNoteMsg = { t: 'p2p-note'; reason: 'policy' | 'encoding'; count: number };
+
 /** client -> relay: periodic self-report of direct-path traffic (UD-11:
  *  числа неконтролируемы сервером, в дашборде помечаются self-report) */
 export type StatsMsg = {
@@ -208,6 +223,7 @@ export type ControlMsg =
   | SignalCloseMsg
   | P2pStatusMsg
   | P2pResultMsg
+  | P2pNoteMsg
   | CookiePutMsg
   | StatsMsg;
 
