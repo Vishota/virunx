@@ -69,6 +69,11 @@ export interface StartOptions {
    *  off = через VPS идут только HTML-страницы, служебные скрипты и сигналинг;
    *  посетитель без прямого канала не получает ничего (UD-44) */
   fallback?: boolean;
+  /** релей ничего не проксирует (default off, UD-054): только знакомит браузер
+   *  с этой машиной (signaling) и отдаёт страницу-заставку. Данные приложения
+   *  через релей не идут вовсе — включая HTML. Посетитель, до которого нельзя
+   *  дотянуться напрямую, получает объяснение, а не данные. Включает fallback: false */
+  proxy?: boolean;
   /** версия пакета (CLI передаёт свою): уходит в hello для админки и заголовком
    *  `x-virun-client` на каждом ответе — отладочная информация рядом с версией
    *  релея в `x-powered-by`; версии могут не совпадать (UD-47) */
@@ -83,6 +88,9 @@ export interface Tunnel extends EventEmitter {
   on(event: 'url', listener: (url: string | null, id: string) => void): this;
   on(event: 'request', listener: (r: RequestStat) => void): this;
   on(event: 'p2p', listener: (e: P2pEvent) => void): this;
+  /** предупреждение, которое стоит показать владельцу туннеля (например, релей
+   *  не поддерживает --no-proxy, UD-054) */
+  on(event: 'notice', listener: (message: string) => void): this;
 }
 
 /** исход попытки посетителя подключиться напрямую (UD-43) — в журнал клиента */
@@ -223,6 +231,14 @@ function toBuf(data: RawData): Buffer {
   return Buffer.from(data);
 }
 
+/** страница осталась без прямого канала из-за самого приложения: что увидит
+ *  владелец в консоли (UD-055) */
+function pagesWithoutP2p(msg: Extract<ControlMsg, { t: 'p2p-note' }>): string {
+  const pages = `${msg.count} page${msg.count === 1 ? '' : 's'}`;
+  if (msg.reason === 'encoding') return `p2p is off for ${pages}: the app serves them compressed even when asked for plain HTML`;
+  return `p2p is off for ${pages}: their Content-Security-Policy admits no script`;
+}
+
 export class Tunnel extends EventEmitter {
   readonly id: string;
   readonly port: number;
@@ -244,6 +260,12 @@ export class Tunnel extends EventEmitter {
   private lastRefusal?: string;
   private readonly hidden: boolean;
   private readonly fallback: boolean;
+  /** релей только знакомит (UD-054): заявлено владельцем и подтверждено релеем */
+  private readonly proxy: boolean;
+  private relayWillProxy = true;
+  private proxyNoticeSent = false;
+  /** причины страниц без прямого канала, о которых владелец уже предупреждён */
+  private readonly notedPages = new Set<string>();
   private retryTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private readonly bpTimer: NodeJS.Timeout;
@@ -294,7 +316,8 @@ export class Tunnel extends EventEmitter {
     this.token = opts.token;
     this.hostRewrite = opts.hostRewrite !== false;
     this.hidden = opts.hidden === true;
-    this.fallback = opts.fallback !== false;
+    this.proxy = opts.proxy !== false;
+    this.fallback = opts.fallback !== false && this.proxy;
     this.version = typeof opts.version === 'string' && opts.version ? opts.version.slice(0, 32) : null;
     this.agent = new http.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 15_000 });
     this.bpTimer = setInterval(() => this.resumeSockets(), 300);
@@ -351,6 +374,16 @@ export class Tunnel extends EventEmitter {
     return this.p2p?.available ?? false;
   }
 
+  /** релей ничего не проксирует (--no-proxy), и релей это подтвердил (UD-054) */
+  get noProxy(): boolean {
+    return !this.proxy;
+  }
+
+  /** релей на связи переносит данные туннеля; false — только знакомит */
+  get relayProxies(): boolean {
+    return this.proxy || this.relayWillProxy;
+  }
+
   get publicUrl(): string | null {
     return this._publicUrl;
   }
@@ -401,9 +434,12 @@ export class Tunnel extends EventEmitter {
         v: PROTOCOL_VERSION,
         id: this.id,
         ...(this.token ? { token: this.token } : {}),
-        ...(this.p2p?.available ? { p2p: true, p2pQueue: true, cookieBridge: true } : {}),
+        // мост кук нужен только там, где релей проксирует: без проксирования
+        // значения Set-Cookie через релей не идут вовсе (UD-054)
+        ...(this.p2p?.available ? { p2p: true, p2pQueue: true, ...(this.proxy ? { cookieBridge: true } : {}) } : {}),
         ...(this.hidden ? { hidden: true } : {}),
         ...(this.fallback ? {} : { fallback: false }),
+        ...(this.proxy ? {} : { proxy: false }),
         ...(this.version ? { version: this.version } : {}),
       };
       this.sendCtrl(hello);
@@ -501,6 +537,13 @@ export class Tunnel extends EventEmitter {
         this._publicUrl = msg.publicUrl;
         this.iceServers = msg.iceServers ?? [];
         this.cookieKey = openKey(msg.cookieKey);
+        // релей моложе 0.5.1 подтверждает режим; старый поля не шлёт и будет
+        // проксировать страницы — владелец должен об этом узнать (UD-054)
+        this.relayWillProxy = msg.proxy !== false;
+        if (!this.proxy && this.relayWillProxy && !this.proxyNoticeSent) {
+          this.proxyNoticeSent = true;
+          this.emit('notice', 'this relay does not know --no-proxy: it will still carry the pages of this tunnel');
+        }
         this.p2p?.setIceServers(this.iceServers);
         this.setState('live');
         this.emit('url', msg.publicUrl, msg.id);
@@ -575,6 +618,13 @@ export class Tunnel extends EventEmitter {
         // только с релея: по DC это прислал бы сам посетитель
         if (channel.relay) this.p2pResults.set(msg.vid, msg);
         break;
+      case 'p2p-note':
+        // каждая причина — одна строка за запуск: счёт растёт с каждым посетителем
+        if (channel.relay && !this.notedPages.has(msg.reason)) {
+          this.notedPages.add(msg.reason);
+          this.emit('notice', pagesWithoutP2p(msg));
+        }
+        break;
       default:
         break;
     }
@@ -603,6 +653,19 @@ export class Tunnel extends EventEmitter {
   // -- visitor request handling ----------------------------------------------
 
   private startReq(msg: ReqMsg, channel: Channel): void {
+    // --no-proxy: данные через релей не идут вовсе. Релей такой запрос не
+    // пришлёт — это защита от старого или чужого релея (UD-054)
+    if (!this.proxy && channel.relay) {
+      channel.ctrl({
+        t: 'resp-start',
+        rid: msg.rid,
+        status: 403,
+        statusText: 'Forbidden',
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'x-virun-error': 'proxy-off' },
+      });
+      channel.ctrl({ t: 'resp-end', rid: msg.rid });
+      return;
+    }
     // повтор rid (перезапуск SW посетителя сбрасывает его счётчик): старый
     // контекст закрываем, иначе его ответные кадры уйдут в новый запрос
     const stale = this.ctxs.get(msg.rid);
