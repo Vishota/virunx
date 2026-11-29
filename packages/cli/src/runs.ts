@@ -4,8 +4,10 @@
 // и с какого порта раздаёт эта машина прямо сейчас (UD-48).
 //
 // Каждый virunx пишет ~/.virunx/run/<pid>.json и обновляет в нём счётчики;
-// список читает файлы и выбрасывает записи мёртвых процессов. Реестр
-// best-effort: если домашний каталог недоступен для записи — просто пуст.
+// список читает файлы и выбрасывает записи мёртвых процессов и устаревшие:
+// номер процесса достаётся другому, а чужая запись не должна выдавать чужой
+// процесс за туннель. Реестр best-effort: если домашний каталог недоступен
+// для записи — просто пуст.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,24 +29,33 @@ export interface RunRecord extends RunStats {
   relay: string;
   p2p: boolean;
   fallback: boolean;
+  /** релей только знакомит (--no-proxy); у записей клиента 0.5.0 поля нет */
+  proxy?: boolean;
   hidden: boolean;
   startedAt: number;
 }
 
 const STATS_REFRESH_MS = 5000;
 const TOUCH_DELAY_MS = 200;
+/* запись переписывается каждые STATS_REFRESH_MS; старше — её автор уже не
+ * работает, каким бы ни был процесс с тем же номером */
+const STALE_MS = 30_000;
 
 export function runDir(): string {
   return path.join(os.homedir(), '.virunx', 'run');
 }
 
-function alive(pid: number): boolean {
+function alive(pid: number, file: string): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (e) {
-    // чужой процесс: он есть, просто сигнал нельзя — считаем живым
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
+    // чужой процесс: он есть, просто сигнал нельзя — решает свежесть записи
+    if ((e as NodeJS.ErrnoException).code !== 'EPERM') return false;
+  }
+  try {
+    return Date.now() - fs.statSync(file).mtimeMs < STALE_MS;
+  } catch {
+    return false;
   }
 }
 
@@ -67,7 +78,7 @@ export function readRuns(): RunRecord[] {
     } catch {
       rec = null;
     }
-    if (!rec || typeof rec !== 'object' || typeof rec.id !== 'string' || !alive(Number(name.slice(0, -5)))) {
+    if (!rec || typeof rec !== 'object' || typeof rec.id !== 'string' || !alive(Number(name.slice(0, -5)), file)) {
       try {
         fs.unlinkSync(file);
       } catch {
