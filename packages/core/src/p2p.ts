@@ -25,6 +25,7 @@ import {
   encodeFrame,
   parseControl,
 } from '@virun/proto';
+import { MdnsResolver, hiddenNames, withResolved } from './mdns';
 
 interface NdcDataChannel {
   sendMessage(msg: string): boolean;
@@ -122,6 +123,9 @@ interface Session {
   /** посетитель из той же сети, что и клиент (судя по релею) */
   sameIp: boolean;
   timer: NodeJS.Timeout;
+  /** посетитель скрыл адрес за mDNS-именем; сколько таких адресов удалось узнать */
+  hiddenSeen: number;
+  unhidden: number;
 }
 
 /** кандидаты по типам: "2 host, 1 srflx" — видно, донёс ли сигналинг адреса
@@ -158,7 +162,8 @@ export class P2pBridge {
 
   constructor(
     private readonly cbs: P2pCallbacks,
-    private iceServers: string[]
+    private iceServers: string[],
+    private readonly mdns: MdnsResolver = new MdnsResolver()
   ) {
     this.ndc = loadWebRtc();
   }
@@ -193,6 +198,7 @@ export class P2pBridge {
     } catch {
       /* ignore */
     }
+    this.mdns.close();
   }
 
   private drop(vid: string, reason: string): void {
@@ -227,7 +233,7 @@ export class P2pBridge {
         vid,
         false,
         reason,
-        `ice ${ice || 'unknown'} · candidates here ${summarize(s.local)}, visitor ${summarize(s.remote)}`,
+        `ice ${ice || 'unknown'} · candidates here ${summarize(s.local)}, visitor ${summarize(s.remote)}${this.hiddenNote(s)}`,
         s.sameIp
       );
     }
@@ -264,6 +270,8 @@ export class P2pBridge {
         remote: {},
         opened: false,
         sameIp: false,
+        hiddenSeen: 0,
+        unhidden: 0,
         timer: setTimeout(() => {
           if (created.dcs.size === 0) this.drop(msg.vid, 'no-channel');
         }, HANDSHAKE_TIMEOUT_MS),
@@ -290,16 +298,58 @@ export class P2pBridge {
     try {
       if (blob.type === 'desc' && blob.sdp && blob.sdpType) {
         noteCandidates(s.remote, blob.sdp);
+        // описание — сразу: ответ посетителя не ждёт адресов
         s.pc.setRemoteDescription(blob.sdp, blob.sdpType);
+        // кандидаты в описании со скрытым адресом узнают его и добавляются отдельно
+        let mid = '0';
+        for (const line of blob.sdp.split(/\r?\n/)) {
+          const own = /^a=mid:(\S+)/.exec(line);
+          if (own) mid = own[1];
+          if (line.startsWith('a=candidate:') && hiddenNames(line).length) this.accept(msg.vid, s, line, mid);
+        }
       } else if (blob.type === 'ice' && blob.candidate) {
         // браузер шлёт без "a=", libdatachannel принимает с "a=" — нормализуем
         const cand = blob.candidate.startsWith('a=') ? blob.candidate : `a=${blob.candidate}`;
         noteCandidates(s.remote, cand);
-        s.pc.addRemoteCandidate(cand, blob.mid ?? '0');
+        this.accept(msg.vid, s, cand, blob.mid ?? '0');
       }
     } catch {
       /* некорректный blob от посетителя — игнор */
     }
+  }
+
+  /** кандидат посетителя → в ICE, сразу. Адрес, скрытый браузером за
+   *  mDNS-именем, клиент узнаёт сам (mdns.ts): иначе libdatachannel его не
+   *  разрешит. Ждёт только сам такой кандидат — остальные идут, не дожидаясь
+   *  его адреса: посетитель из другой сети приходит по своему публичному */
+  private accept(vid: string, s: Session, cand: string, mid: string): void {
+    const names = hiddenNames(cand);
+    if (!names.length) return this.addCandidate(vid, s, cand, mid);
+    s.hiddenSeen += names.length;
+    void Promise.all(names.map((name) => this.mdns.resolve(name))).then((found) => {
+      if (this.sessions.get(vid) !== s) return;
+      const ips = new Map<string, string>();
+      names.forEach((name, i) => {
+        if (found[i]) ips.set(name, found[i]);
+      });
+      s.unhidden += ips.size;
+      if (ips.size) this.addCandidate(vid, s, withResolved(cand, ips), mid);
+    });
+  }
+
+  private addCandidate(vid: string, s: Session, cand: string, mid: string): void {
+    if (this.sessions.get(vid) !== s) return;
+    try {
+      s.pc.addRemoteCandidate(cand, mid);
+    } catch {
+      /* некорректный кандидат — игнор */
+    }
+  }
+
+  /** что стало со скрытым адресом посетителя — читается по журналу клиента (UD-43) */
+  private hiddenNote(s: Session): string {
+    if (!s.hiddenSeen) return '';
+    return s.unhidden ? ' · visitor address found via mDNS' : ' · visitor address (mDNS) not found: not in this network, or the mDNS port is taken';
   }
 
   /** выбранная пара кандидатов: "host 192.168.1.5:53114 ↔ host 192.168.1.7:53000" */
@@ -317,7 +367,7 @@ export class P2pBridge {
   private wireChannel(vid: string, s: Session, dc: NdcDataChannel): void {
     if (!s.opened) {
       s.opened = true;
-      this.cbs.outcome(vid, true, 'connected', this.describePair(s.pc), s.sameIp);
+      this.cbs.outcome(vid, true, 'connected', this.describePair(s.pc) + this.hiddenNote(s), s.sameIp);
     }
     const chan: Channel = {
       relay: false,
