@@ -391,15 +391,24 @@ function main(): void {
     if (e.sameIp) {
       if (hintedSame) return;
       hintedSame = true;
+      // браузер прячет адрес посетителя за mDNS-именем; клиент ищет его сам и
+      // сам начинает обмен (UD-058) — по этому признаку причины различаются
+      if (/found via mDNS/.test(e.detail)) {
+        console.log('  ! the visitor is in this network and their address was found, but no direct path exists:');
+        console.log('    the router separates the devices — "AP/client isolation", a guest network or different subnets.');
+        return;
+      }
+      console.log('  ! the visitor shares this machine\'s public address, but no direct path was found.');
+      if (/\(mDNS\) not found/.test(e.detail)) {
+        console.log('    Their address in this network was not found: they are behind the same address but not in this network, or multicast DNS (UDP 5353) is blocked here or the port is taken.');
+      }
       if (process.platform === 'win32') {
-        console.log('  ! the visitor is on the same network as this machine, but no direct path was found.');
-        console.log('    Usual cause on Windows: the firewall drops incoming UDP for node.exe on the current network profile.');
+        console.log('    If they are in this network: the firewall may drop incoming UDP for the program that runs this tunnel (node.exe here; another program gets a rule of its own).');
         console.log('    To allow it (PowerShell as administrator; with nvm-windows — again after a node version switch):');
         console.log(
           `      New-NetFirewallRule -DisplayName "virunx (node.exe)" -Direction Inbound -Action Allow -Program "${nodePath()}" -Protocol UDP -Profile Private,Domain`
         );
       } else {
-        console.log('  ! the visitor is on the same network as this machine, but no direct path was found:');
         console.log('    allow incoming UDP for node in this machine\'s firewall, or check "AP/client isolation" on the router');
       }
     } else if (e.reason !== 'visitor-left' && e.reason !== 'no-report') {
