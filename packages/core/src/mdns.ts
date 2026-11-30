@@ -10,6 +10,24 @@
 // Здесь клиент сам спрашивает адрес в multicast и подставляет его в кандидат:
 // первую проверку шлёт клиент, а ответы на инициированный им обмен файрвол
 // пропускает.
+//
+// Как спрашивать — проверено на машине с Wi-Fi и двумя виртуальными адаптерами
+// (Hyper-V, WSL).
+// • Один сокет на порт 5353, как у браузеров и системного клиента: вопрос должен
+//   идти с этого порта — на вопрос с другого порта браузеры не отвечают.
+// • Вопрос уходит через каждый интерфейс: в группу и широковещательно в его
+//   подсеть. Первая версия слала только multicast в группу — телефон владельца
+//   его не получил; широковещательную копию устройства в Wi-Fi получают (так
+//   ответили Edge и Android-устройство той же сети). Интерфейсы обходятся по
+//   очереди, с ожиданием отправки: отправка асинхронная, и подряд заданные
+//   интерфейсы все уходят через последний (поймано: три копии ушли через
+//   виртуальный адаптер WSL, ни одной через Wi-Fi).
+// • Ответ браузер шлёт в группу, и слышит его каждый, кто вступил в группу на
+//   своём интерфейсе. Членство открывается на адресе каждого интерфейса и
+//   только так: членство «по умолчанию» вместе с членством на адресе не живёт
+//   (второе даёт EINVAL). Сокет на адресе интерфейса вместо «0.0.0.0» не
+//   годится: на Windows он забирает у остальных программ все unicast-ответы
+//   на этот порт.
 
 import dgram from 'node:dgram';
 import os from 'node:os';
@@ -22,8 +40,10 @@ const RETRY_AFTER_MS = 250;
 const CACHE_MS = 60_000;
 /** имени не оказалось в этой сети — не переспрашивать каждый кандидат */
 const MISS_MS = 5000;
-/** сокету не досталось порта (занят без общего доступа) — не пробовать каждую попытку */
+/** порту не досталось сокета (занят без общего доступа) — не пробовать каждую попытку */
 const COOLDOWN_MS = 30_000;
+/** сети нужно время, чтобы что-нибудь ответить в multicast; раньше сеть не считается молчащей */
+const SILENT_AFTER_MS = 15_000;
 
 /** так браузеры называют скрытый адрес: UUID и «.local» */
 const HIDDEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.local$/i;
@@ -115,10 +135,35 @@ function addressRecords(msg: Buffer): { name: string; ip: string }[] {
   return out;
 }
 
+/** широковещательный адрес подсети интерфейса; без маски — неизвестен */
+function subnetBroadcast(address: string, netmask: string | undefined): string | null {
+  const a = address.split('.').map(Number);
+  const m = (netmask ?? '').split('.').map(Number);
+  if (a.length !== 4 || m.length !== 4 || [...a, ...m].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return a.map((v, i) => (v | (255 ^ m[i])) & 255).join('.');
+}
+
+/** IPv4-сети этой машины: по одной на адрес интерфейса */
+function localNetworks(): { address: string; broadcast: string | null }[] {
+  const out: { address: string; broadcast: string | null }[] = [];
+  const seen = new Set<string>();
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const iface of list ?? []) {
+      if (iface.family !== 'IPv4' || iface.internal || seen.has(iface.address)) continue;
+      seen.add(iface.address);
+      out.push({ address: iface.address, broadcast: subnetBroadcast(iface.address, iface.netmask) });
+    }
+  }
+  return out;
+}
+
 interface Waiter {
   resolve(ip: string | null): void;
   timer: NodeJS.Timeout;
 }
+
+/** почему последний поиск кончился ничем — читается по журналу клиента */
+export type MdnsMiss = 'down' | 'silent' | 'no-answer';
 
 export interface MdnsOptions {
   /** порт multicast DNS; другой — только для тестов */
@@ -129,10 +174,17 @@ export interface MdnsOptions {
 }
 
 export class MdnsResolver {
-  private socket: dgram.Socket | null = null;
   private readonly waiters = new Map<string, Waiter[]>();
   private readonly cache = new Map<string, { ip: string | null; at: number; ttl: number }>();
+  private socket: dgram.Socket | null = null;
   private downUntil = 0;
+  /** адреса интерфейсов, на которых сокет вступил в группу */
+  private readonly joined = new Set<string>();
+  /** когда открылся сокет: с этого момента сеть успевает что-нибудь ответить в multicast */
+  private openedAt = 0;
+  /** ответы mDNS, услышанные с тех пор: молчит ли сеть вообще */
+  private heard = 0;
+  private lastMissValue: MdnsMiss = 'no-answer';
   private readonly port: number;
   private readonly timeoutMs: number;
   private readonly retryMs: number;
@@ -149,22 +201,39 @@ export class MdnsResolver {
     return this.socket !== null;
   }
 
-  /** адрес скрытого имени или null: имени нет в этой сети либо сокету не досталось порта */
+  /** почему последний поиск кончился ничем */
+  get lastMiss(): MdnsMiss {
+    return this.lastMissValue;
+  }
+
+  /** адрес скрытого имени или null: имени нет в этой сети либо порту не досталось сокетов */
   resolve(name: string): Promise<string | null> {
     if (!isHiddenName(name)) return Promise.resolve(null);
     const key = name.toLowerCase();
     const hit = this.cache.get(key);
     if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.ip);
-    if (Date.now() < this.downUntil) return Promise.resolve(null);
+    if (Date.now() < this.downUntil) {
+      this.lastMissValue = 'down';
+      return Promise.resolve(null);
+    }
     return new Promise((resolve) => {
-      const list = this.waiters.get(key) ?? [];
-      list.push({ resolve, timer: setTimeout(() => this.finish(key, null), this.timeoutMs) });
-      this.waiters.set(key, list);
-      if (this.socket) {
-        this.ask(key);
+      const waiter: Waiter = { resolve, timer: setTimeout(() => this.finish(key, null), this.timeoutMs) };
+      const list = this.waiters.get(key);
+      if (list) {
+        // уже спрашивают — новый ждущий присоединяется
+        list.push(waiter);
         return;
       }
-      this.open();
+      this.waiters.set(key, [waiter]);
+      // первый вопрос — сразу; сокет ещё не открыт — сразу после открытия
+      if (this.socket) this.ask(key);
+      else this.open();
+      const tick = (): void => {
+        if (!this.waiters.has(key)) return;
+        this.ask(key);
+        setTimeout(tick, this.retryMs).unref?.();
+      };
+      setTimeout(tick, this.retryMs).unref?.();
     });
   }
 
@@ -181,73 +250,101 @@ export class MdnsResolver {
 
   private finish(key: string, ip: string | null): void {
     const list = this.waiters.get(key);
+    if (!list) return;
     this.waiters.delete(key);
-    if (list) this.cache.set(key, { ip, at: Date.now(), ttl: ip ? this.cacheMs : MISS_MS });
-    for (const w of list ?? []) {
+    this.cache.set(key, { ip, at: Date.now(), ttl: ip ? this.cacheMs : MISS_MS });
+    if (ip === null) {
+      this.lastMissValue = !this.socket
+        ? 'down'
+        : !this.heard && Date.now() - this.openedAt > SILENT_AFTER_MS
+          ? 'silent'
+          : 'no-answer';
+    }
+    for (const w of list) {
       clearTimeout(w.timer);
       w.resolve(ip);
     }
   }
 
+  /** один вопрос через каждый интерфейс: в группу и широковещательно в его подсеть */
   private ask(key: string): void {
     const sock = this.socket;
     if (!sock) return;
-    try {
-      sock.send(query(key), MDNS_PORT, MDNS_GROUP);
-    } catch {
-      /* the socket is closing */
-    }
-    setTimeout(() => {
-      if (this.socket === sock && this.waiters.has(key)) this.ask(key);
-    }, this.retryMs).unref?.();
+    void this.spread(sock, query(key), localNetworks());
   }
 
-  /** один сокет на весь туннель: открывается при первом скрытом имени */
+  /** интерфейсы по очереди, следующий — только когда предыдущий пакет ушёл: отправка
+   *  асинхронная, и подряд заданные интерфейсы все уходят через последний (поймано
+   *  на Windows: три копии ушли через виртуальный адаптер, ни одной через Wi-Fi) */
+  private async spread(sock: dgram.Socket, packet: Buffer, nets: { address: string; broadcast: string | null }[]): Promise<void> {
+    const send = (port: number, address: string): Promise<void> =>
+      new Promise((done) => {
+        try {
+          sock.send(packet, port, address, () => done());
+        } catch {
+          done();
+        }
+      });
+    for (const net of nets) {
+      if (this.socket !== sock) return;
+      this.join(net.address);
+      try {
+        sock.setMulticastInterface(net.address);
+      } catch {
+        /* нет multicast на этом интерфейсе — копия в подсеть всё равно уходит */
+      }
+      await send(this.port, MDNS_GROUP);
+      if (net.broadcast) await send(this.port, net.broadcast);
+    }
+  }
+
+  /** вступить в группу на интерфейсе, если ещё не: новый интерфейс слышен с этого момента */
+  private join(address: string): void {
+    if (this.joined.has(address)) return;
+    try {
+      this.socket?.addMembership(MDNS_GROUP, address);
+      this.joined.add(address);
+    } catch {
+      /* этот интерфейс multicast не принимает: ответы в группу на нём не слышны */
+    }
+  }
+
+  private hear(msg: Buffer): void {
+    if (msg.length < 12) return;
+    // ответы, не вопросы: чужие вопросы сеть не оживляют
+    if (msg[2] & 0x80) this.heard += 1;
+    for (const rec of addressRecords(msg)) {
+      if (this.waiters.has(rec.name)) this.finish(rec.name, rec.ip);
+    }
+  }
+
+  /** сокет открывается при первом скрытом имени и живёт, пока жив туннель */
   private open(): void {
     const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     this.socket = sock;
-    sock.on('message', (msg) => {
-      if (this.socket !== sock) return;
-      for (const rec of addressRecords(msg)) {
-        if (this.waiters.has(rec.name)) this.finish(rec.name, rec.ip);
-      }
-    });
-    sock.on('error', () => {
-      if (this.socket !== sock) return;
-      this.fail(sock);
-    });
-    sock.on('listening', () => {
-      if (this.socket !== sock) return;
-      // группа на каждом интерфейсе: посетитель может быть в любой из сетей машины
-      try {
-        sock.addMembership(MDNS_GROUP);
-        sock.setMulticastLoopback(true);
-      } catch {
-        // без членства в группе ответов не будет: сокет закрывается, чтобы не мешать
-        this.fail(sock);
-        return;
-      }
-      for (const list of Object.values(os.networkInterfaces())) {
-        for (const iface of list ?? []) {
-          // интерфейс без multicast (виртуальный адаптер) не мешает остальным
-          if (iface.family === 'IPv4' && !iface.internal) {
-            try {
-              sock.addMembership(MDNS_GROUP, iface.address);
-            } catch {
-              /* this interface does not take multicast */
-            }
-          }
+    this.joined.clear();
+    sock.on('message', (msg) => this.hear(msg));
+    sock.on('error', () => this.fail(sock));
+    try {
+      sock.bind(this.port, () => {
+        if (this.socket !== sock) return;
+        this.openedAt ||= Date.now();
+        try {
+          sock.setMulticastTTL(255);
+          sock.setBroadcast(true);
+        } catch {
+          /* параметры остались по умолчанию */
         }
-      }
-    });
-    sock.bind(this.port, () => {
-      if (this.socket !== sock) return;
-      for (const key of this.waiters.keys()) this.ask(key);
-    });
+        for (const key of [...this.waiters.keys()]) this.ask(key);
+      });
+    } catch {
+      this.fail(sock);
+    }
   }
 
-  /** порт не достался: все ждущие получают «нет», следующая попытка — через паузу */
+  /** порт не достался: сокет закрывается, ждущие получают «нет», следующая попытка — через паузу */
   private fail(sock: dgram.Socket): void {
+    if (this.socket !== sock) return;
     this.socket = null;
     this.downUntil = Date.now() + COOLDOWN_MS;
     for (const key of [...this.waiters.keys()]) this.finish(key, null);

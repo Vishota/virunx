@@ -346,10 +346,16 @@ export class P2pBridge {
     }
   }
 
-  /** что стало со скрытым адресом посетителя — читается по журналу клиента (UD-43) */
+  /** что стало со скрытым адресом посетителя и почему нет — читается по журналу клиента (UD-43, UD-058) */
   private hiddenNote(s: Session): string {
     if (!s.hiddenSeen) return '';
-    return s.unhidden ? ' · visitor address found via mDNS' : ' · visitor address (mDNS) not found: not in this network, or the mDNS port is taken';
+    if (s.unhidden) return ' · visitor address found via mDNS';
+    const why = {
+      down: 'the mDNS port is taken by another program',
+      silent: 'no multicast DNS reaches this machine',
+      'no-answer': 'not in this network',
+    }[this.mdns.lastMiss];
+    return ` · visitor address (mDNS) not found: ${why}`;
   }
 
   /** выбранная пара кандидатов: "host 192.168.1.5:53114 ↔ host 192.168.1.7:53000" */

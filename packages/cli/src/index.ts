@@ -399,8 +399,12 @@ function main(): void {
         return;
       }
       console.log('  ! the visitor shares this machine\'s public address, but no direct path was found.');
-      if (/\(mDNS\) not found/.test(e.detail)) {
-        console.log('    Their address in this network was not found: they are behind the same address but not in this network, or multicast DNS (UDP 5353) is blocked here or the port is taken.');
+      if (/port is taken/.test(e.detail)) {
+        console.log('    The mDNS port (UDP 5353) is taken by another program on this machine, so their address could not be asked for.');
+      } else if (/no multicast DNS/.test(e.detail)) {
+        console.log('    Either they are not in this network, or no multicast DNS (UDP 5353) has reached this machine since the tunnel started — the router may cut multicast (guest or isolated Wi-Fi).');
+      } else if (/\(mDNS\) not found/.test(e.detail)) {
+        console.log('    Their address in this network was not found: they are behind the same public address but in another network (guest Wi-Fi, another router), or their browser did not answer.');
       }
       if (process.platform === 'win32') {
         console.log('    If they are in this network: the firewall may drop incoming UDP for the program that runs this tunnel (node.exe here; another program gets a rule of its own).');
