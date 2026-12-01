@@ -9,7 +9,7 @@
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { defaultIdFromDir, sanitizeId, startTunnel } from '@virun/core';
+import { defaultIdFromDir, sameNetworkHint, sanitizeId, startTunnel } from '@virun/core';
 import { readRuns, registerRun } from './runs';
 
 const VERSION = '0.5.1';
@@ -389,32 +389,12 @@ function main(): void {
       `  ${time}  P2P     ${who} via relay: ${e.reason} · ${e.sameIp ? 'same network' : 'other network'} · ${e.detail}`
     );
     if (e.sameIp) {
+      // совет о сети — только для причин из сети: visitor-left и другие уходы сеть не объясняют
       if (hintedSame) return;
+      const hint = sameNetworkHint(e.reason, e.detail, process.platform, nodePath());
+      if (!hint.length) return;
       hintedSame = true;
-      // браузер прячет адрес посетителя за mDNS-именем; клиент ищет его сам и
-      // сам начинает обмен (UD-058) — по этому признаку причины различаются
-      if (/found via mDNS/.test(e.detail)) {
-        console.log('  ! the visitor is in this network and their address was found, but no direct path exists:');
-        console.log('    the router separates the devices — "AP/client isolation", a guest network or different subnets.');
-        return;
-      }
-      console.log('  ! the visitor shares this machine\'s public address, but no direct path was found.');
-      if (/port is taken/.test(e.detail)) {
-        console.log('    The mDNS port (UDP 5353) is taken by another program on this machine, so their address could not be asked for.');
-      } else if (/no multicast DNS/.test(e.detail)) {
-        console.log('    Either they are not in this network, or no multicast DNS (UDP 5353) has reached this machine since the tunnel started — the router may cut multicast (guest or isolated Wi-Fi).');
-      } else if (/\(mDNS\) not found/.test(e.detail)) {
-        console.log('    Their address in this network was not found: they are behind the same public address but in another network (guest Wi-Fi, another router), or their browser did not answer.');
-      }
-      if (process.platform === 'win32') {
-        console.log('    If they are in this network: the firewall may drop incoming UDP for the program that runs this tunnel (node.exe here; another program gets a rule of its own).');
-        console.log('    To allow it (PowerShell as administrator; with nvm-windows — again after a node version switch):');
-        console.log(
-          `      New-NetFirewallRule -DisplayName "virunx (node.exe)" -Direction Inbound -Action Allow -Program "${nodePath()}" -Protocol UDP -Profile Private,Domain`
-        );
-      } else {
-        console.log('    allow incoming UDP for node in this machine\'s firewall, or check "AP/client isolation" on the router');
-      }
+      for (const line of hint) console.log(line);
     } else if (e.reason !== 'visitor-left' && e.reason !== 'no-report') {
       if (hintedOther) return;
       hintedOther = true;

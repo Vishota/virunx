@@ -107,6 +107,8 @@ export type P2pEvent =
       detail: string;
     };
 
+export { sameNetworkHint } from './hints';
+
 /** err codes after which retrying is pointless. `id-taken` и `server-full` —
  *  временные состояния релея: первый фатален только при первом подключении
  *  (имя занято — честная ошибка), при переподключении уходит в backoff */
