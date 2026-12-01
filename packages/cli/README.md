@@ -54,18 +54,20 @@ nothing. For sensitive data there is `--no-proxy`: the server only introduces
 the visitor to this machine — none of your data crosses it, not even pages.
 
 A visitor in the same network as this machine (the same Wi-Fi, for example)
-gets one question from the browser: whether the site may access the local
+may get one question from the browser: whether the site may access the local
 network. Chrome, Edge and Brave require this permission before they let a
 public site connect to LAN addresses, and for WebRTC they do not ask by
-themselves — the page asks for it at the moment of connection, and waits for
-the answer, 8 seconds at most. While the question is pending the page's files
-wait for the direct channel, 6 seconds at most; a visitor who refuses or
-ignores the question is served through the relay. In a `--no-proxy` tunnel
-nothing can come through the relay, so the screen says that local network
-access is needed, and a refusal brings a screen saying where to allow it.
-Brave by default keeps the permission only until the site is closed, so the
-question returns on the next visit. Visitors from other networks are not
-asked, and nobody is asked once the direct connection is already open.
+themselves. The page asks only when it is needed: it first tries for 0.7
+second without any question — a browser that was allowed earlier lets the
+connection through — and if the direct connection did not open, it makes the
+browser ask and waits for the answer, 8 seconds at most. While the question is
+pending the page's files wait for the direct channel, 6 seconds at most; a
+visitor who refuses or ignores the question is served through the relay. In a
+`--no-proxy` tunnel nothing can come through the relay, so the screen says that
+local network access is needed while the browser asks, and the final failure
+screen says where to allow it. Brave by default keeps the permission only
+until the site is closed. Visitors from other networks are not asked, and
+nobody is asked once the direct connection is already open.
 
 ## Options
 
