@@ -146,6 +146,10 @@ export default defineConfig({ server: { allowedHosts: ['.run.vishota.com'] } })
 - **Sessions work.** Cookies, including `HttpOnly` ones, are set and sent on
   both paths, and the app sees `Origin` and `Referer` on the direct path too.
 
+**Cookies in `--no-proxy`.** Nothing comes through the server there, so the page
+script sets the app's cookies itself and the `HttpOnly` flag is dropped: a session
+cookie set through such a tunnel can be read by the page's scripts.
+
 ## For visitors
 
 The first visit opens a light connecting screen — «virunx · Соединяем…» — and
