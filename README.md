@@ -57,8 +57,8 @@ A visitor in the same network as this machine (the same Wi-Fi, for example)
 may get one question from the browser: whether the site may access the local
 network. Chrome, Edge and Brave require this permission before they let a
 public site connect to LAN addresses, and for WebRTC they do not ask by
-themselves. The page asks only when it is needed: it first tries for 0.7
-second without any question — a browser that was allowed earlier lets the
+themselves. The page asks only when it is needed: it first tries for 1.2
+seconds without any question — a browser that was allowed earlier lets the
 connection through — and if the direct connection did not open, it makes the
 browser ask and waits for the answer, 8 seconds at most. While the question is
 pending the page's files wait for the direct channel, 6 seconds at most; a
