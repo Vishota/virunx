@@ -14,7 +14,9 @@
 //
 // Flow control: credit-окна — механизм шейпера релея, в p2p их нет. Здесь
 // backpressure по SCTP-буферу канала (bufferedAmount): frame() возвращает false,
-// туннель ставит локальный ответ на паузу до ready().
+// туннель ставит локальный ответ на паузу до ready(). Возобновление — по событию
+// библиотеки «буфер опустел до порога» (drained); таймер движка остаётся
+// страховкой на случай, когда события нет.
 
 import { createRequire } from 'node:module';
 import {
@@ -34,6 +36,9 @@ interface NdcDataChannel {
   onClosed(cb: () => void): void;
   bufferedAmount(): number;
   close(): void;
+  /** есть с node-datachannel 0.33; в более старой версии остаётся опрос таймером */
+  setBufferedAmountLowThreshold?(size: number): void;
+  onBufferedAmountLow?(cb: () => void): void;
 }
 interface NdcCandidate {
   address: string;
@@ -97,6 +102,9 @@ export interface P2pCallbacks {
   frame(kind: number, rid: string, payload: Buffer): void;
   /** пора отчитаться статами в релей (DC открылся/закрылся; дальше по таймеру) */
   stats(): void;
+  /** буфер канала опустел до половины — очередь этого канала уходит дальше без
+   *  ожидания таймера движка (одна проверка в 300 мс держала канал на ~175 Мбит/с) */
+  drained(chan: Channel): void;
   /** попытка посетителя получить прямой канал завершилась: ok — канал открыт,
    *  detail — выбранная пара; иначе reason и что видела эта машина (ICE,
    *  кандидаты) — «почему не p2p» читается по журналу клиента (UD-43) */
@@ -415,6 +423,15 @@ export class P2pBridge {
       },
       label: () => `p2p:${vid}`,
     };
+    // ready() == «буфер не больше половины» — тот же порог, что и у события
+    try {
+      if (typeof dc.setBufferedAmountLowThreshold === 'function' && typeof dc.onBufferedAmountLow === 'function') {
+        dc.setBufferedAmountLowThreshold(DC_BACKLOG_LIMIT / 2);
+        dc.onBufferedAmountLow(() => this.cbs.drained(chan));
+      }
+    } catch {
+      /* без события остаётся опрос таймером */
+    }
     dc.onMessage((msg) => {
       if (typeof msg === 'string') {
         this.bytesIn += Buffer.byteLength(msg);

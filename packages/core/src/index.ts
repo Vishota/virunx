@@ -337,6 +337,7 @@ export class Tunnel extends EventEmitter {
           frame: (kind, rid, payload) => this.onDecodedFrame(kind, rid, payload),
           stats: () => this.reportStats(),
           outcome: (vid, ok, reason, detail, sameIp) => this.onP2pOutcome(vid, ok, reason, detail, sameIp),
+          drained: (chan) => this.resumeChannel(chan),
         },
         []
       );
@@ -1022,6 +1023,14 @@ export class Tunnel extends EventEmitter {
       }
       // p2p backpressure: буфер канала опустел — очередь уходит дальше
       if (c.bpQueue && c.bpQueue.length > 0 && c.channel.ready()) this.flushQueued(c);
+    }
+  }
+
+  /** p2p: событие «буфер канала опустел до половины» — та же проверка, что и в
+   *  resumeSockets, только сразу для одного канала, а не раз в 300 мс */
+  private resumeChannel(chan: Channel): void {
+    for (const c of this.ctxs.values()) {
+      if (c.channel === chan && c.bpQueue && c.bpQueue.length > 0 && chan.ready()) this.flushQueued(c);
     }
   }
 
