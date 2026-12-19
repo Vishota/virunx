@@ -1,6 +1,6 @@
 {
   "name": "virunx-source",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "sources of the npm package virunx: the CLI and its libraries",
   "license": "GPL-3.0-only",
