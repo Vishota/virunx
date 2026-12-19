@@ -302,9 +302,20 @@ export class P2pBridge {
     if (!link) {
       if (blob.type !== 'desc' || !blob.sdp) return; // соединение открывает только offer
       if (k >= P2P_CONNS || (k > 0 && !s?.links.has(0))) return; // добавленные — после первого, и не больше P2P_CONNS
-      s ??= { links: new Map(), opened: false, sameIp: false };
-      this.sessions.set(msg.vid, s);
-      link = this.openLink(ndc, msg.vid, s, k);
+      const session: Session = s ?? { links: new Map(), opened: false, sameIp: false };
+      try {
+        link = this.openLink(ndc, msg.vid, session, k);
+      } catch {
+        /* библиотека не создала PeerConnection (не хватило ресурсов). Первое соединение —
+         * неудача посетителя, и владелец о ней узнаёт; добавленное страница закроет сама
+         * по таймауту. Сессия не остаётся: нечего убирать по таймауту */
+        if (k === 0) this.cbs.outcome(msg.vid, false, 'no-webrtc', 'peer connection was not created', msg.sameIp === true);
+        return;
+      }
+      if (!s) {
+        s = session;
+        this.sessions.set(msg.vid, s);
+      }
     }
     if (!s) return; // соединение есть — значит, есть и сессия
     if (msg.sameIp === true) s.sameIp = true;
