@@ -8,7 +8,7 @@ npx virunx -p 3000
 ```
 
 ```
-virunx 0.5.2
+virunx 0.5.1
   legal    Copyright (C) 2026 Vishota — https://run.vishota.com
            GPL-3.0-only, no warranty: free software, free to redistribute under its
            conditions; the text: virunx license
@@ -101,12 +101,12 @@ local port, uptime, traffic and mode:
 
 ```
 $ virunx list
-virunx 0.5.2 — 2 tunnels running on this device
+virunx 0.5.1 — 2 tunnels running on this device
 
   myapp
      link     https://myapp.run.vishota.com
      target   localhost:3000
-     up       12m 4s   pid 41842   virunx 0.5.2
+     up       12m 4s   pid 41842   virunx 0.5.1
      traffic  213 requests   1.2MB in   38.4MB out   last 3s ago
      mode     p2p on   relay fallback on
 ```

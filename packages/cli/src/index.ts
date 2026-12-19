@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { defaultIdFromDir, sameNetworkHint, sanitizeId, startTunnel } from '@virun/core';
 import { readRuns, registerRun } from './runs';
 
-const VERSION = '0.5.2';
+const VERSION = '0.5.1';
 const DEFAULT_RELAY = 'wss://relay.run.vishota.com';
 /* «Appropriate Legal Notices» по GPL-3.0 (UD-051): автор, отсутствие гарантии,
  * право распространять на условиях лицензии и где читать её текст. Показываются
