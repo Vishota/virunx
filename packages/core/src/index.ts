@@ -46,6 +46,8 @@ export interface RequestStat {
   /** response body bytes (local app -> visitor) */
   bytesOut: number;
   err?: string;
+  /** ошибка до конца тела запроса: к приложению запрос уйти не мог */
+  noEnd?: boolean;
 }
 
 export interface StartOptions {
@@ -214,6 +216,8 @@ interface Ctx {
   bpQueue?: Array<{ kind: number; buf: Buffer }>;
   /** p2p: тело дочитано из приложения, resp-end уйдёт после опустошения очереди */
   bpEnd?: boolean;
+  /** конец тела запроса пришёл: без него запрос к приложению не отправляется */
+  reqEnded?: boolean;
   // http kind
   req?: http.ClientRequest;
   res?: http.IncomingMessage;
@@ -602,7 +606,10 @@ export class Tunnel extends EventEmitter {
         break;
       case 'req-end': {
         const c = this.ctxs.get(msg.rid);
-        if (c) c.req?.end();
+        if (c) {
+          c.reqEnded = true;
+          c.req?.end();
+        }
         break;
       }
       case 'abort':
@@ -1003,6 +1010,8 @@ export class Tunnel extends EventEmitter {
       bytesIn: ctx.bytesIn,
       bytesOut: ctx.bytesOut,
       ...(err ? { err } : {}),
+      // без конца тела запрос к приложению не отправляется (диагностика «socket hang up» через 6 с)
+      ...(err && !ctx.reqEnded ? { noEnd: true } : {}),
     });
   }
 

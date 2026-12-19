@@ -368,7 +368,7 @@ function main(): void {
     registry?.touch();
     const time = new Date().toTimeString().slice(0, 8);
     const url = r.url.length > 40 ? `${r.url.slice(0, 39)}~` : r.url;
-    const err = r.err ? `  !${r.err}` : '';
+    const err = r.err ? `  !${r.err}${r.noEnd ? ', body end not received' : ''}` : '';
     console.log(
       `  ${time}  ${r.method.padEnd(7)} ${url.padEnd(40)} ${String(r.status).padStart(3)} ${String(r.ms).padStart(7)}ms ${fmtBytes(r.bytesOut).padStart(9)}${err}`
     );
