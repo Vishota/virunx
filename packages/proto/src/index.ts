@@ -21,7 +21,14 @@ export const FrameKind = {
   WsUp: 3,
   /** bytes from the local app on an upgraded (websocket) connection, client -> relay */
   WsDown: 4,
+  /** response spread over several connections of the visitor (UD-070), client -> page:
+   *  [5][ridLen:1][rid][sid:4][seq:4][flags:1][payload] — see encodeStriped */
+  Striped: 5,
 } as const;
+
+/** flags of a Striped frame: bit 0 — the payload is a JSON control message
+ *  (resp-start, resp-end); otherwise it is response body bytes */
+export const STRIPE_CTRL = 1;
 
 export type FrameKindValue = (typeof FrameKind)[keyof typeof FrameKind];
 
@@ -35,6 +42,23 @@ export function encodeFrame(kind: number, rid: string, payload: Buffer = Buffer.
   out[1] = ridBuf.length;
   ridBuf.copy(out, 2);
   payload.copy(out, 2 + ridBuf.length);
+  return out;
+}
+
+/** frame of a response spread over connections. sid identifies the response (a new one
+ *  for every response, so a repeated frame 0 is not mistaken for a new response), seq
+ *  orders the frames whatever connection brings them; both are big-endian */
+export function encodeStriped(rid: string, sid: number, seq: number, flags: number, payload: Buffer): Buffer {
+  const ridBuf = Buffer.from(rid, 'ascii');
+  if (ridBuf.length > MAX_RID_LEN) throw new Error(`rid too long: ${rid}`);
+  const out = Buffer.allocUnsafe(11 + ridBuf.length + payload.length);
+  out[0] = FrameKind.Striped;
+  out[1] = ridBuf.length;
+  ridBuf.copy(out, 2);
+  out.writeUInt32BE(sid >>> 0, 2 + ridBuf.length);
+  out.writeUInt32BE(seq >>> 0, 6 + ridBuf.length);
+  out[10 + ridBuf.length] = flags;
+  payload.copy(out, 11 + ridBuf.length);
   return out;
 }
 
@@ -52,6 +76,28 @@ export function decodeFrame(data: Buffer): DecodedFrame | null {
     kind: data[0],
     rid: data.toString('ascii', 2, 2 + ridLen),
     payload: data.subarray(2 + ridLen),
+  };
+}
+
+export interface DecodedStriped {
+  rid: string;
+  /** unsigned 32-bit */
+  sid: number;
+  seq: number;
+  flags: number;
+  payload: Buffer;
+}
+
+/** the caller checks the kind (decodeFrame) */
+export function decodeStriped(data: Buffer): DecodedStriped | null {
+  const f = decodeFrame(data);
+  if (!f || f.payload.length < 9) return null;
+  return {
+    rid: f.rid,
+    sid: f.payload.readUInt32BE(0),
+    seq: f.payload.readUInt32BE(4),
+    flags: f.payload[8],
+    payload: f.payload.subarray(9),
   };
 }
 
@@ -164,13 +210,20 @@ export type CloseMsg = { t: 'close'; rid: string };
  *  now send for this rid (fair-share shaper backpressure, see p2p-plan §5) */
 export type CreditMsg = { t: 'credit'; rid: string; n: number };
 
+/** page -> client over a DataChannel: how far a response spread over connections has
+ *  arrived (UD-070). seq — the next expected frame number (every lower one was delivered
+ *  in order); got[k] — the highest frame number received over connection k (-1: none) */
+export type AckMsg = { t: 'ack'; rid: string; seq: number; got?: number[] };
+
 // --- P2P signaling (visitor WebRTC endpoints, p2p-plan §2) ------------------
 
 /** visitor <-> relay <-> client: SDP/ICE blob for a visitor session `vid`.
  *  data — opaque JSON string (offer/answer/ice), relay never inspects it.
  *  sameIp (relay -> client): посетитель пришёл с того же адреса, что и клиент.
  *  Соединений у посетителя несколько (UD-068): ответ на первый оффер несёт `conns` —
- *  сколько их будет; каждое сообщение добавленного соединения — номер `k` (с единицы) */
+ *  сколько их будет; каждое сообщение добавленного соединения — номер `k` (с единицы).
+ *  Первый оффер с `stripe: 1` — страница умеет собирать ответ, разложенный по
+ *  соединениям (UD-070); без поля клиент шлёт как раньше */
 export type SignalMsg = { t: 'signal'; vid: string; data: string; sameIp?: boolean };
 
 /** relay -> client: the visitor signaling socket went away — drop its PCs */
@@ -221,6 +274,7 @@ export type ControlMsg =
   | AbortMsg
   | CloseMsg
   | CreditMsg
+  | AckMsg
   | SignalMsg
   | SignalCloseMsg
   | P2pStatusMsg

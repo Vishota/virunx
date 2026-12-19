@@ -17,17 +17,28 @@
 // сигнальные сообщения помечены номером `k`. Запрос идёт по одному соединению:
 // ответ уходит через тот же Channel, что принёс запрос.
 //
+// Большой ответ раскладывается по всем соединениям посетителя (Stripe, UD-070;
+// p2p-plan, п. 7): у соединения предел отдачи на мобильной сети. Только если
+// страница объявила умение (`stripe: 1` в первом оффере) и соединений два или
+// больше; ответ с известной длиной до STRIPE_MIN и WebSocket — по одному, как раньше.
+//
 // Flow control: credit-окна — механизм шейпера релея, в p2p их нет. Здесь
 // backpressure по SCTP-буферу канала (bufferedAmount): frame() возвращает false,
 // туннель ставит локальный ответ на паузу до ready(). Возобновление — по событию
 // библиотеки «буфер опустел до порога» (drained); таймер движка остаётся
 // страховкой на случай, когда события нет.
 
+import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import {
+  type AckMsg,
   type ControlMsg,
+  type ReqMsg,
+  type RespStartMsg,
   type SignalCloseMsg,
   type SignalMsg,
+  FrameKind,
+  STRIPE_CTRL,
   decodeFrame,
   encodeFrame,
   parseControl,
@@ -91,6 +102,8 @@ export interface Channel {
   ctrl(msg: ControlMsg): void;
   /** false = буфер канала переполнен, вызвать позже (после ready()) */
   frame(kind: number, rid: string, payload: Buffer): boolean;
+  /** уже закодированный кадр — одним сообщением, как есть (раскладка сама ставит вид и rid) */
+  raw?(buf: Buffer): boolean;
   ready(): boolean;
   close(): void;
   label(): string;
@@ -99,7 +112,8 @@ export interface Channel {
 export interface P2pCallbacks {
   /** signaling blob клиент → релей → посетитель */
   signal(vid: string, data: string): void;
-  /** DC закрылся — label вида `p2p:<vid>` */
+  /** DC закрылся — label вида `p2p:<vid>`; раскладка ответа, оставшаяся без
+   *  соединений, — `p2p:<vid>*<rid>` (UD-070) */
   channelClosed(label: string): void;
   /** control-сообщение от посетителя (req/req-end/abort) */
   control(msg: ControlMsg, chan: Channel): void;
@@ -130,6 +144,8 @@ interface Link {
   k: number;
   pc: NdcPeerConnection;
   dcs: Set<NdcDataChannel>;
+  /** Channel открытого DC — по нему раскладка отдаёт кадры (UD-070) */
+  chan?: Channel;
   /** кандидаты по типам: свои и посетителя */
   local: Record<string, number>;
   remote: Record<string, number>;
@@ -145,6 +161,13 @@ interface Session {
   opened: boolean;
   /** посетитель из той же сети, что и клиент (судя по релею) */
   sameIp: boolean;
+  /** страница умеет собирать ответ, разложенный по соединениям (`stripe: 1` в первом оффере) */
+  stripe: boolean;
+  /** ответы в раскладке: rid → Stripe (UD-070) */
+  stripes: Map<string, Stripe>;
+  /** соединение → до каких пор оно в наказании (застряло, был повтор) */
+  suspect: Record<number, number>;
+  owner?: StripeOwner;
 }
 
 /** кандидаты по типам: "2 host, 1 srflx" — видно, донёс ли сигналинг адреса
@@ -173,6 +196,274 @@ const HANDSHAKE_TIMEOUT_MS = 20_000;
  *  Страница узнаёт число из ответа на первый оффер (`conns`) и открывает остальные
  *  сама; старая страница остаётся с одним соединением, как раньше */
 export const P2P_CONNS = 4;
+
+/** окно раскладки на один ответ: столько байт может уйти без подтверждения страницы —
+ *  больше страница и не накопит. RFC 6182 §5.3 советует буфер приёма 2·ΣBW·RTT_max:
+ *  четыре соединения по 15 Мбит/с и 250 мс — 3,75 МБ */
+const STRIPE_WINDOW = 4_000_000;
+/** ответ с известным content-length не длиннее идёт по одному соединению, как раньше:
+ *  четыре кадра тела раскладывать нечего, а первое соединение только что принесло запрос */
+const STRIPE_MIN = 256_000;
+/** данных в одном кадре раскладки: кадр уходит одним сообщением до DC_FRAME_MAX, а кусок
+ *  тела движка — 64 КиБ. Один кусок — один кадр, как в ответе по одному соединению */
+const STRIPE_PART = 65_536;
+/** младший кадр не подтверждён столько — его соединение считается застрявшим */
+const STRIPE_RTX_MS = 600;
+/** после повтора соединение столько времени получает меньше кадров */
+const STRIPE_SUSPECT_MS = 3_000;
+
+interface Member {
+  k: number;
+  chan: Channel;
+}
+
+interface PendingFrame {
+  seq: number;
+  data: Buffer;
+  ctrl: boolean;
+  /** соединение, которому кадр отдан; −1 — ждёт повтора */
+  member: number;
+}
+
+/** что раскладка знает о посетителе: открытые соединения и штрафы планирования */
+interface StripeOwner {
+  /** только открытые соединения */
+  members(): Member[];
+  /** соединение застряло (был повтор по таймеру): несколько секунд кадров ему не дают */
+  suspected(k: number): boolean;
+  suspect(k: number): void;
+  add(stripe: Stripe): void;
+  remove(stripe: Stripe): void;
+  /** окно ответа подвинулось — движок может слать дальше */
+  drained(stripe: Stripe): void;
+}
+
+/** один ответ, разложенный по соединениям посетителя (UD-070). Для движка это Channel:
+ *  resp-start, тело и resp-end приходят в ctrl()/frame(), здесь они получают номера и
+ *  расходятся по соединениям; кадр живёт здесь, пока страница не подтвердит его номер
+ *  (RFC 8684 §3.3.6). Пока ответ не разложен — это соединение запроса как есть */
+class Stripe implements Channel {
+  readonly relay = false;
+  /** номер ответа: новый на каждый — повтор кадра 0 страница не примет за новый ответ */
+  private readonly sid = randomBytes(4).readUInt32BE(0);
+  private plain = true;
+  private gone = false;
+  private ended = false;
+  private next = 0;
+  /** всё младше доставлено странице по порядку */
+  private acked = 0;
+  private unacked = 0;
+  private pending = new Map<number, PendingFrame>();
+  /** кадры без соединения (все буферы полны или соединение закрылось) — уходят снова */
+  private retry: PendingFrame[] = [];
+  /** по каждому соединению — наибольший полученный страницей номер кадра */
+  private got: number[] = [];
+  private rtx: NodeJS.Timeout | null = null;
+  private headAt = 0;
+  private rr = 0;
+
+  constructor(
+    readonly rid: string,
+    private readonly vid: string,
+    /** соединение, по которому пришёл запрос */
+    private readonly base: Channel,
+    private readonly baseK: number,
+    private readonly owner: StripeOwner
+  ) {}
+
+  get striped(): boolean {
+    return !this.plain;
+  }
+
+  label(): string {
+    return this.striped ? `p2p:${this.vid}*${this.rid}` : this.base.label();
+  }
+
+  ctrl(msg: ControlMsg): void {
+    if (this.plain) {
+      if (msg.t !== 'resp-start' || this.small(msg) || this.owner.members().length < 2) {
+        this.base.ctrl(msg);
+        return;
+      }
+      this.plain = false;
+      this.owner.add(this);
+    }
+    if (msg.t === 'resp-end') this.ended = true;
+    this.push(Buffer.from(JSON.stringify(msg), 'utf8'), true);
+  }
+
+  frame(kind: number, rid: string, payload: Buffer): boolean {
+    if (this.plain || kind !== FrameKind.RespBody) return this.base.frame(kind, rid, payload);
+    return this.push(payload, false);
+  }
+
+  ready(): boolean {
+    return this.striped ? this.owner.members().some((m) => m.chan.ready()) : this.base.ready();
+  }
+
+  close(): void {
+    this.forget();
+  }
+
+  /** подтверждение страницы: seq — что доставлено по порядку, got — что пришло по каждому
+   *  соединению. Сверх отправленного не применяется: страница — чужая сторона */
+  ack(msg: AckMsg): void {
+    if (this.gone || this.plain) return;
+    let moved = false;
+    const asked = Math.floor(Number(msg.seq));
+    const seq = Math.min(Math.max(Number.isFinite(asked) ? asked : 0, 0), this.next);
+    if (seq > this.acked) {
+      this.acked = seq;
+      moved = true;
+      for (const [s, p] of this.pending) {
+        if (s < seq) {
+          this.pending.delete(s);
+          this.unacked -= p.data.length;
+        }
+      }
+    }
+    if (Array.isArray(msg.got)) {
+      msg.got.forEach((raw, k) => {
+        // соединений у посетителя не больше P2P_CONNS; длиннее — чужая выдумка
+        if (k >= P2P_CONNS || typeof raw !== 'number' || !Number.isFinite(raw)) return;
+        const v = Math.min(Math.max(Math.floor(raw), -1), this.next);
+        if (v <= (this.got[k] ?? -1)) return;
+        this.got[k] = v;
+        moved = true;
+      });
+    }
+    if (!moved) return;
+    // ответ забыт, только когда конец тоже подтверждён: подтверждение сверх
+    // отправленного ничего не освобождает
+    if (this.ended && this.pending.size === 0) {
+      this.forget();
+      return;
+    }
+    this.headAt = Date.now();
+    this.arm(true);
+    this.flush();
+    this.owner.drained(this);
+  }
+
+  /** соединение закрылось: его кадры, ещё не подтверждённые по порядку, уходят снова по
+   *  остальным — тот же номер, повтор страница отбрасывает (RFC 8684 §3.3.1) */
+  memberGone(k: number): void {
+    if (this.gone || this.plain) return;
+    this.takeBack(k);
+    this.flush();
+  }
+
+  /** кадры без соединения — в дорогу, пока соединения принимают */
+  flush(): void {
+    if (this.gone || this.retry.length === 0) return;
+    const left: PendingFrame[] = [];
+    for (const p of this.retry) if (!this.transmit(p)) left.push(p);
+    this.retry = left;
+  }
+
+  forget(): void {
+    if (this.gone) return;
+    this.gone = true;
+    if (this.rtx) clearTimeout(this.rtx);
+    this.rtx = null;
+    this.pending.clear();
+    this.retry = [];
+    this.unacked = 0;
+    if (this.striped) this.owner.remove(this);
+  }
+
+  private small(msg: RespStartMsg): boolean {
+    const len = msg.headers['content-length'];
+    const n = typeof len === 'string' ? Number(len) : NaN;
+    return Number.isFinite(n) && n >= 0 && n <= STRIPE_MIN;
+  }
+
+  /** false — окно ответа заполнено (или соединений не осталось): кадр остаётся у движка до ready() */
+  private push(data: Buffer, ctrl: boolean): boolean {
+    if (this.gone || this.unacked + data.length > STRIPE_WINDOW) return false;
+    // кусок тела длиннее STRIPE_PART делится на кадры: кадр обязан уйти одним сообщением
+    for (let off = 0; off < data.length || off === 0; off += STRIPE_PART) {
+      const part = data.subarray(off, Math.min(off + STRIPE_PART, data.length));
+      const p: PendingFrame = { seq: this.next++, data: part, ctrl, member: -1 };
+      this.pending.set(p.seq, p);
+      this.unacked += part.length;
+      if (!this.transmit(p)) this.retry.push(p);
+      // начало ответа или первый кадр после паузы: с этого момента считается простой
+      if (p.seq === 0 || this.pending.size === 1) this.headAt = Date.now();
+    }
+    this.arm(false);
+    return true;
+  }
+
+  /** кадр → соединение с наименьшим числом ещё не полученных по нему кадров; не принял
+   *  буфером — следующее по счёту. Первый кадр ответа — по соединению запроса: оно
+   *  только что принесло сам запрос */
+  private transmit(p: PendingFrame): boolean {
+    const members = this.owner.members();
+    const order = members.map((m) => ({ m, score: this.score(m, p, members.length) }));
+    order.sort((a, b) => a.score - b.score);
+    this.rr = (this.rr + 1) % 1_000_000;
+    const whole = Buffer.allocUnsafe(9 + p.data.length);
+    whole.writeUInt32BE(this.sid, 0);
+    whole.writeUInt32BE(p.seq, 4);
+    whole[8] = p.ctrl ? STRIPE_CTRL : 0;
+    p.data.copy(whole, 9);
+    for (const { m } of order) {
+      // кадр с заголовками длиннее DC_FRAME_MAX: уходит одним сообщением, без деления
+      if (!m.chan.raw?.(encodeFrame(FrameKind.Striped, this.rid, whole))) continue;
+      p.member = m.k;
+      return true;
+    }
+    return false;
+  }
+
+  /** число кадров соединения, которые страница ещё не получила; при равенстве — по кругу.
+   *  Застрявшему соединению — бесконечность: кадр достаётся ему, только когда других нет */
+  private score(m: Member, p: PendingFrame, count: number): number {
+    if (p.seq === 0) return m.k === this.baseK ? 0 : 1;
+    if (this.owner.suspected(m.k)) return Infinity;
+    let n = 0;
+    const seen = this.got[m.k] ?? -1;
+    for (const q of this.pending.values()) if (q.member === m.k && q.seq > seen) n++;
+    return n + ((m.k + this.rr) % count) / 100;
+  }
+
+  private takeBack(k: number): void {
+    if (k < 0) return;
+    for (const p of this.pending.values()) {
+      if (p.member === k) {
+        p.member = -1;
+        this.retry.push(p);
+      }
+    }
+  }
+
+  /** младший кадр не подтверждён STRIPE_RTX_MS — его соединение молчит: все его кадры
+   *  уходят снова по остальным (RFC 8684 §3.3.6 — повтор на другом пути) */
+  private rtxFire(): void {
+    this.rtx = null;
+    if (this.gone) return;
+    const head = this.pending.get(this.acked);
+    if (!head) return;
+    if (head.member >= 0) {
+      this.owner.suspect(head.member);
+      this.takeBack(head.member);
+      this.flush();
+    }
+    this.headAt = Date.now();
+    this.arm(false);
+  }
+
+  private arm(restart: boolean): void {
+    if (restart && this.rtx) {
+      clearTimeout(this.rtx);
+      this.rtx = null;
+    }
+    if (this.rtx || this.gone || this.pending.size === 0) return;
+    this.rtx = setTimeout(() => this.rtxFire(), Math.max(0, STRIPE_RTX_MS - (Date.now() - this.headAt)));
+    this.rtx.unref?.();
+  }
+}
 
 export class P2pBridge {
   private readonly ndc: NdcModule | null;
@@ -230,6 +521,7 @@ export class P2pBridge {
     const s = this.sessions.get(vid);
     if (!s) return;
     this.sessions.delete(vid);
+    this.failStripes(s);
     // канал так и не открылся — владелец видит, что видела эта машина (UD-43)
     const failed = !s.opened && !this.closed;
     const first = s.links.get(0) ?? s.links.values().next().value;
@@ -276,6 +568,54 @@ export class P2pBridge {
     this.closeLink(link);
   }
 
+  /** открытые соединения посетителя — раскладка выбирает среди них */
+  private members(s: Session): Member[] {
+    const out: Member[] = [];
+    for (const link of s.links.values()) {
+      if (link.chan && link.dcs.size > 0) out.push({ k: link.k, chan: link.chan });
+    }
+    return out;
+  }
+
+  /** взгляд раскладки на посетителя: соединения, штрафы, события движка */
+  private ownerOf(s: Session): StripeOwner {
+    if (!s.owner) {
+      s.owner = {
+        members: () => this.members(s),
+        suspected: (k) => Date.now() < (s.suspect[k] ?? 0),
+        suspect: (k) => {
+          s.suspect[k] = Date.now() + STRIPE_SUSPECT_MS;
+        },
+        add: (stripe) => {
+          s.stripes.get(stripe.rid)?.forget();
+          s.stripes.set(stripe.rid, stripe);
+        },
+        remove: (stripe) => {
+          if (s.stripes.get(stripe.rid) === stripe) s.stripes.delete(stripe.rid);
+        },
+        drained: (stripe) => this.cbs.drained(stripe),
+      };
+    }
+    return s.owner;
+  }
+
+  /** канал ответа на запрос: обычный либо раскладка по соединениям (UD-070) — страница
+   *  объявила умение, соединений два или больше, и это не WebSocket */
+  private responseChannel(vid: string, s: Session, msg: ReqMsg, chan: Channel, k: number): Channel {
+    if (!s.stripe || msg.upgrade || this.members(s).length < 2) return chan;
+    s.stripes.get(msg.rid)?.forget();
+    return new Stripe(msg.rid, vid, chan, k, this.ownerOf(s));
+  }
+
+  /** соединений не осталось или посетитель ушёл: ответы в раскладке кончены для движка */
+  private failStripes(s: Session): void {
+    for (const st of [...s.stripes.values()]) {
+      const label = st.label();
+      st.forget();
+      this.cbs.channelClosed(label);
+    }
+  }
+
   /** signaling-сокет посетителя закрылся — релей просит убрать сессию */
   signalClose(vid: string): void {
     this.drop(vid, 'visitor-left');
@@ -289,7 +629,7 @@ export class P2pBridge {
     }
     const ndc = this.ndc;
     if (!ndc || this.closed) return;
-    let blob: { type?: string; sdp?: string; sdpType?: string; candidate?: string; mid?: string; k?: number };
+    let blob: { type?: string; sdp?: string; sdpType?: string; candidate?: string; mid?: string; k?: number; stripe?: number };
     try {
       blob = JSON.parse(msg.data);
     } catch {
@@ -302,7 +642,14 @@ export class P2pBridge {
     if (!link) {
       if (blob.type !== 'desc' || !blob.sdp) return; // соединение открывает только offer
       if (k >= P2P_CONNS || (k > 0 && !s?.links.has(0))) return; // добавленные — после первого, и не больше P2P_CONNS
-      const session: Session = s ?? { links: new Map(), opened: false, sameIp: false };
+      const session: Session = s ?? {
+        links: new Map(),
+        opened: false,
+        sameIp: false,
+        stripe: blob.stripe === 1,
+        stripes: new Map(),
+        suspect: {},
+      };
       try {
         link = this.openLink(ndc, msg.vid, session, k);
       } catch {
@@ -475,6 +822,16 @@ export class P2pBridge {
           return false;
         }
       },
+      raw: (buf) => {
+        try {
+          if (dc.bufferedAmount() > DC_BACKLOG_LIMIT) return false;
+          this.bytesOut += buf.length;
+          dc.sendMessageBinary(buf);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       close: () => {
         try {
           dc.close();
@@ -484,11 +841,15 @@ export class P2pBridge {
       },
       label: () => label,
     };
+    link.chan = chan;
     // ready() == «буфер не больше половины» — тот же порог, что и у события
     try {
       if (typeof dc.setBufferedAmountLowThreshold === 'function' && typeof dc.onBufferedAmountLow === 'function') {
         dc.setBufferedAmountLowThreshold(DC_BACKLOG_LIMIT / 2);
-        dc.onBufferedAmountLow(() => this.cbs.drained(chan));
+        dc.onBufferedAmountLow(() => {
+          this.cbs.drained(chan);
+          for (const st of s.stripes.values()) st.flush();
+        });
       }
     } catch {
       /* без события остаётся опрос таймером */
@@ -498,7 +859,17 @@ export class P2pBridge {
         this.bytesIn += Buffer.byteLength(msg);
         const parsed = parseControl(msg);
         if (!parsed) return;
-        if (parsed.t === 'req') this.reqs += 1;
+        if (parsed.t === 'ack') {
+          s.stripes.get(parsed.rid)?.ack(parsed);
+          return;
+        }
+        // гость отказался от ответа: кадры раскладки ему больше не нужны
+        if (parsed.t === 'abort' || parsed.t === 'close') s.stripes.get(parsed.rid)?.forget();
+        if (parsed.t === 'req') {
+          this.reqs += 1;
+          this.cbs.control(parsed, this.responseChannel(vid, s, parsed, chan, link.k));
+          return;
+        }
         this.cbs.control(parsed, chan);
         return;
       }
@@ -509,7 +880,12 @@ export class P2pBridge {
     });
     dc.onClosed(() => {
       link.dcs.delete(dc);
+      if (link.chan === chan) link.chan = undefined;
       this.cbs.channelClosed(chan.label());
+      // раскладка: кадры этого соединения уходят по остальным; соединений не осталось —
+      // её ответы для движка кончены
+      for (const st of [...s.stripes.values()]) st.memberGone(link.k);
+      if (s.stripes.size > 0 && this.members(s).length === 0) this.failStripes(s);
       this.cbs.stats();
     });
     this.cbs.stats();
