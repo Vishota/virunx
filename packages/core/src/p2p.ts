@@ -310,11 +310,13 @@ class Stripe implements Channel {
   ack(msg: AckMsg): void {
     if (this.gone || this.plain) return;
     let moved = false;
+    let advanced = false;
     const asked = Math.floor(Number(msg.seq));
     const seq = Math.min(Math.max(Number.isFinite(asked) ? asked : 0, 0), this.next);
     if (seq > this.acked) {
       this.acked = seq;
       moved = true;
+      advanced = true;
       for (const [s, p] of this.pending) {
         if (s < seq) {
           this.pending.delete(s);
@@ -339,8 +341,12 @@ class Stripe implements Channel {
       this.forget();
       return;
     }
-    this.headAt = Date.now();
-    this.arm(true);
+    // простой считается для младшего кадра: он сменился — счёт с начала; пришло только
+    // «получено по соединению» — младший кадр тот же, счёт не трогаем
+    if (advanced) {
+      this.headAt = Date.now();
+      this.arm(true);
+    }
     this.flush();
     this.owner.drained(this);
   }
@@ -380,7 +386,8 @@ class Stripe implements Channel {
 
   /** false — окно ответа заполнено (или соединений не осталось): кадр остаётся у движка до ready() */
   private push(data: Buffer, ctrl: boolean): boolean {
-    if (this.gone || this.unacked + data.length > STRIPE_WINDOW) return false;
+    // пустое окно принимает любой кусок: иначе один кусок длиннее окна остановил бы ответ
+    if (this.gone || (this.unacked > 0 && this.unacked + data.length > STRIPE_WINDOW)) return false;
     // кусок тела длиннее STRIPE_PART делится на кадры: кадр обязан уйти одним сообщением
     for (let off = 0; off < data.length || off === 0; off += STRIPE_PART) {
       const part = data.subarray(off, Math.min(off + STRIPE_PART, data.length));
