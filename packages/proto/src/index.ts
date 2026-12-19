@@ -168,7 +168,9 @@ export type CreditMsg = { t: 'credit'; rid: string; n: number };
 
 /** visitor <-> relay <-> client: SDP/ICE blob for a visitor session `vid`.
  *  data — opaque JSON string (offer/answer/ice), relay never inspects it.
- *  sameIp (relay -> client): посетитель пришёл с того же адреса, что и клиент */
+ *  sameIp (relay -> client): посетитель пришёл с того же адреса, что и клиент.
+ *  Соединений у посетителя несколько (UD-068): ответ на первый оффер несёт `conns` —
+ *  сколько их будет; каждое сообщение добавленного соединения — номер `k` (с единицы) */
 export type SignalMsg = { t: 'signal'; vid: string; data: string; sameIp?: boolean };
 
 /** relay -> client: the visitor signaling socket went away — drop its PCs */

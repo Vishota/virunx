@@ -12,6 +12,11 @@
 // сообщениями, бинарные фреймы [kind:1][ridLen:1][rid][payload]. Запросы
 // попадают в те же хендлеры, ответы уходят через ctx.channel (Channel ниже).
 //
+// Соединений на посетителя несколько (P2P_CONNS, UD-068): страница открывает
+// первое, как раньше, и по ответу на его оффер (`conns`) — добавленные; их
+// сигнальные сообщения помечены номером `k`. Запрос идёт по одному соединению:
+// ответ уходит через тот же Channel, что принёс запрос.
+//
 // Flow control: credit-окна — механизм шейпера релея, в p2p их нет. Здесь
 // backpressure по SCTP-буферу канала (bufferedAmount): frame() возвращает false,
 // туннель ставит локальный ответ на паузу до ready(). Возобновление — по событию
@@ -120,20 +125,26 @@ export interface P2pStats {
   conns: number;
 }
 
-interface Session {
+interface Link {
+  /** 0 — первое соединение посетителя, дальше — добавленные (UD-068) */
+  k: number;
   pc: NdcPeerConnection;
   dcs: Set<NdcDataChannel>;
   /** кандидаты по типам: свои и посетителя */
   local: Record<string, number>;
   remote: Record<string, number>;
-  /** хоть один DC открылся — попытка удалась, закрытие сессии не неудача */
-  opened: boolean;
-  /** посетитель из той же сети, что и клиент (судя по релею) */
-  sameIp: boolean;
   timer: NodeJS.Timeout;
   /** посетитель скрыл адрес за mDNS-именем; сколько таких адресов удалось узнать */
   hiddenSeen: number;
   unhidden: number;
+}
+
+interface Session {
+  links: Map<number, Link>;
+  /** хоть один DC открылся — попытка удалась, закрытие сессии не неудача */
+  opened: boolean;
+  /** посетитель из той же сети, что и клиент (судя по релею) */
+  sameIp: boolean;
 }
 
 /** кандидаты по типам: "2 host, 1 srflx" — видно, донёс ли сигналинг адреса
@@ -156,6 +167,12 @@ const DC_BACKLOG_LIMIT = 4_000_000;
 const DC_FRAME_MAX = 65_536;
 /** сессия без единого DC за это время — ICE не пробился, убираем */
 const HANDSHAKE_TIMEOUT_MS = 20_000;
+/** соединений на посетителя (UD-068). У DataChannel предел на одно соединение: на
+ *  мобильной сети телефона 15–30 Мбит/с, четыре соединения дают 99 % обычного HTTPS.
+ *  Каждый запрос идёт по одному соединению — порядок внутри запроса сохраняется сам.
+ *  Страница узнаёт число из ответа на первый оффер (`conns`) и открывает остальные
+ *  сама; старая страница остаётся с одним соединением, как раньше */
+export const P2P_CONNS = 4;
 
 export class P2pBridge {
   private readonly ndc: NdcModule | null;
@@ -193,7 +210,7 @@ export class P2pBridge {
     this.reportedOut = this.bytesOut;
     this.reportedReqs = this.reqs;
     let conns = 0;
-    for (const s of this.sessions.values()) conns += s.dcs.size;
+    for (const s of this.sessions.values()) for (const link of s.links.values()) conns += link.dcs.size;
     return { bytesIn, bytesOut, reqs, conns };
   }
 
@@ -213,18 +230,32 @@ export class P2pBridge {
     const s = this.sessions.get(vid);
     if (!s) return;
     this.sessions.delete(vid);
-    clearTimeout(s.timer);
     // канал так и не открылся — владелец видит, что видела эта машина (UD-43)
     const failed = !s.opened && !this.closed;
+    const first = s.links.get(0) ?? s.links.values().next().value;
     let ice = '';
-    if (failed) {
+    if (failed && first) {
       try {
-        ice = s.pc.iceState();
+        ice = first.pc.iceState();
       } catch {
         /* pc is already closed */
       }
     }
-    for (const dc of s.dcs) {
+    for (const link of s.links.values()) this.closeLink(link);
+    if (failed && first) {
+      this.cbs.outcome(
+        vid,
+        false,
+        reason,
+        `ice ${ice || 'unknown'} · candidates here ${summarize(first.local)}, visitor ${summarize(first.remote)}${this.hiddenNote(first)}`,
+        s.sameIp
+      );
+    }
+  }
+
+  private closeLink(link: Link): void {
+    clearTimeout(link.timer);
+    for (const dc of link.dcs) {
       try {
         dc.close();
       } catch {
@@ -232,19 +263,17 @@ export class P2pBridge {
       }
     }
     try {
-      s.pc.close();
+      link.pc.close();
     } catch {
       /* ignore */
     }
-    if (failed) {
-      this.cbs.outcome(
-        vid,
-        false,
-        reason,
-        `ice ${ice || 'unknown'} · candidates here ${summarize(s.local)}, visitor ${summarize(s.remote)}${this.hiddenNote(s)}`,
-        s.sameIp
-      );
-    }
+  }
+
+  /** добавленное соединение не открылось за отведённое время: уходит одно, первое остаётся */
+  private dropLink(s: Session, link: Link): void {
+    if (s.links.get(link.k) !== link) return;
+    s.links.delete(link.k);
+    this.closeLink(link);
   }
 
   /** signaling-сокет посетителя закрылся — релей просит убрать сессию */
@@ -252,7 +281,7 @@ export class P2pBridge {
     this.drop(vid, 'visitor-left');
   }
 
-  /** blob от посетителя через релей (desc/ice) */
+  /** blob от посетителя через релей (desc/ice); добавленные соединения помечены номером `k` */
   signal(msg: SignalMsg | SignalCloseMsg): void {
     if (msg.t === 'signal-close') {
       this.signalClose(msg.vid);
@@ -260,104 +289,122 @@ export class P2pBridge {
     }
     const ndc = this.ndc;
     if (!ndc || this.closed) return;
-    let blob: { type?: string; sdp?: string; sdpType?: string; candidate?: string; mid?: string };
+    let blob: { type?: string; sdp?: string; sdpType?: string; candidate?: string; mid?: string; k?: number };
     try {
       blob = JSON.parse(msg.data);
     } catch {
       return;
     }
 
+    const k = Math.floor(Number(blob.k)) > 0 ? Math.floor(Number(blob.k)) : 0;
     let s = this.sessions.get(msg.vid);
-    if (!s) {
-      if (blob.type !== 'desc' || !blob.sdp) return; // сессию открывает только offer
-      const pc = new ndc.PeerConnection(`virun-${msg.vid}`, { iceServers: this.iceServers });
-      const created: Session = {
-        pc,
-        dcs: new Set(),
-        local: {},
-        remote: {},
-        opened: false,
-        sameIp: false,
-        hiddenSeen: 0,
-        unhidden: 0,
-        timer: setTimeout(() => {
-          if (created.dcs.size === 0) this.drop(msg.vid, 'no-channel');
-        }, HANDSHAKE_TIMEOUT_MS),
-      };
-      s = created;
+    let link = s?.links.get(k);
+    if (!link) {
+      if (blob.type !== 'desc' || !blob.sdp) return; // соединение открывает только offer
+      if (k >= P2P_CONNS || (k > 0 && !s?.links.has(0))) return; // добавленные — после первого, и не больше P2P_CONNS
+      s ??= { links: new Map(), opened: false, sameIp: false };
       this.sessions.set(msg.vid, s);
-      pc.onLocalDescription((sdp, type) => {
-        this.cbs.signal(msg.vid, JSON.stringify({ type: 'desc', sdpType: type, sdp }));
-      });
-      pc.onLocalCandidate((candidate, mid) => {
-        noteCandidates(created.local, candidate);
-        // libdatachannel отдаёт с префиксом "a=" — браузерный addIceCandidate ждёт без него
-        this.cbs.signal(msg.vid, JSON.stringify({ type: 'ice', candidate: candidate.replace(/^a=/, ''), mid }));
-      });
-      pc.onDataChannel((dc) => {
-        const cur = this.sessions.get(msg.vid);
-        if (!cur) return;
-        cur.dcs.add(dc);
-        clearTimeout(cur.timer);
-        this.wireChannel(msg.vid, cur, dc);
-      });
+      link = this.openLink(ndc, msg.vid, s, k);
     }
+    if (!s) return; // соединение есть — значит, есть и сессия
     if (msg.sameIp === true) s.sameIp = true;
     try {
       if (blob.type === 'desc' && blob.sdp && blob.sdpType) {
-        noteCandidates(s.remote, blob.sdp);
+        noteCandidates(link.remote, blob.sdp);
         // описание — сразу: ответ посетителя не ждёт адресов
-        s.pc.setRemoteDescription(blob.sdp, blob.sdpType);
+        link.pc.setRemoteDescription(blob.sdp, blob.sdpType);
         // кандидаты в описании со скрытым адресом узнают его и добавляются отдельно
         let mid = '0';
         for (const line of blob.sdp.split(/\r?\n/)) {
           const own = /^a=mid:(\S+)/.exec(line);
           if (own) mid = own[1];
-          if (line.startsWith('a=candidate:') && hiddenNames(line).length) this.accept(msg.vid, s, line, mid);
+          if (line.startsWith('a=candidate:') && hiddenNames(line).length) this.accept(msg.vid, link, line, mid);
         }
       } else if (blob.type === 'ice' && blob.candidate) {
         // браузер шлёт без "a=", libdatachannel принимает с "a=" — нормализуем
         const cand = blob.candidate.startsWith('a=') ? blob.candidate : `a=${blob.candidate}`;
-        noteCandidates(s.remote, cand);
-        this.accept(msg.vid, s, cand, blob.mid ?? '0');
+        noteCandidates(link.remote, cand);
+        this.accept(msg.vid, link, cand, blob.mid ?? '0');
       }
     } catch {
       /* некорректный blob от посетителя — игнор */
     }
   }
 
+  /** новое соединение посетителя: ответ и кандидаты уходят странице через релей */
+  private openLink(ndc: NdcModule, vid: string, s: Session, k: number): Link {
+    const pc = new ndc.PeerConnection(k ? `virun-${vid}-${k}` : `virun-${vid}`, { iceServers: this.iceServers });
+    const link: Link = {
+      k,
+      pc,
+      dcs: new Set(),
+      local: {},
+      remote: {},
+      hiddenSeen: 0,
+      unhidden: 0,
+      timer: setTimeout(() => {
+        if (link.dcs.size === 0) {
+          if (k === 0) this.drop(vid, 'no-channel');
+          else this.dropLink(s, link);
+        }
+      }, HANDSHAKE_TIMEOUT_MS),
+    };
+    s.links.set(k, link);
+    // у добавленных соединений в каждом сообщении стоит номер; ответ на первый оффер
+    // сообщает странице, сколько соединений будет
+    const mark = k ? { k } : {};
+    pc.onLocalDescription((sdp, type) => {
+      this.cbs.signal(
+        vid,
+        JSON.stringify({ type: 'desc', sdpType: type, sdp, ...mark, ...(!k && type === 'answer' ? { conns: P2P_CONNS } : {}) })
+      );
+    });
+    pc.onLocalCandidate((candidate, mid) => {
+      noteCandidates(link.local, candidate);
+      // libdatachannel отдаёт с префиксом "a=" — браузерный addIceCandidate ждёт без него
+      this.cbs.signal(vid, JSON.stringify({ type: 'ice', candidate: candidate.replace(/^a=/, ''), mid, ...mark }));
+    });
+    pc.onDataChannel((dc) => {
+      if (s.links.get(k) !== link) return;
+      link.dcs.add(dc);
+      clearTimeout(link.timer);
+      this.wireChannel(vid, s, link, dc);
+    });
+    return link;
+  }
+
   /** кандидат посетителя → в ICE, сразу. Адрес, скрытый браузером за
    *  mDNS-именем, клиент узнаёт сам (mdns.ts): иначе libdatachannel его не
    *  разрешит. Ждёт только сам такой кандидат — остальные идут, не дожидаясь
    *  его адреса: посетитель из другой сети приходит по своему публичному */
-  private accept(vid: string, s: Session, cand: string, mid: string): void {
+  private accept(vid: string, link: Link, cand: string, mid: string): void {
     const names = hiddenNames(cand);
-    if (!names.length) return this.addCandidate(vid, s, cand, mid);
-    s.hiddenSeen += names.length;
+    if (!names.length) return this.addCandidate(vid, link, cand, mid);
+    link.hiddenSeen += names.length;
     void Promise.all(names.map((name) => this.mdns.resolve(name))).then((found) => {
-      if (this.sessions.get(vid) !== s) return;
+      if (this.sessions.get(vid)?.links.get(link.k) !== link) return;
       const ips = new Map<string, string>();
       names.forEach((name, i) => {
         if (found[i]) ips.set(name, found[i]);
       });
-      s.unhidden += ips.size;
-      if (ips.size) this.addCandidate(vid, s, withResolved(cand, ips), mid);
+      link.unhidden += ips.size;
+      if (ips.size) this.addCandidate(vid, link, withResolved(cand, ips), mid);
     });
   }
 
-  private addCandidate(vid: string, s: Session, cand: string, mid: string): void {
-    if (this.sessions.get(vid) !== s) return;
+  private addCandidate(vid: string, link: Link, cand: string, mid: string): void {
+    if (this.sessions.get(vid)?.links.get(link.k) !== link) return;
     try {
-      s.pc.addRemoteCandidate(cand, mid);
+      link.pc.addRemoteCandidate(cand, mid);
     } catch {
       /* некорректный кандидат — игнор */
     }
   }
 
   /** что стало со скрытым адресом посетителя и почему нет — читается по журналу клиента (UD-43, UD-058) */
-  private hiddenNote(s: Session): string {
-    if (!s.hiddenSeen) return '';
-    if (s.unhidden) return ' · visitor address found via mDNS';
+  private hiddenNote(link: Link): string {
+    if (!link.hiddenSeen) return '';
+    if (link.unhidden) return ' · visitor address found via mDNS';
     const why = {
       down: 'the mDNS port is taken by another program',
       silent: 'no multicast DNS reaches this machine',
@@ -377,12 +424,15 @@ export class P2pBridge {
     }
   }
 
-  /** DC посетителя → Channel для движка туннеля */
-  private wireChannel(vid: string, s: Session, dc: NdcDataChannel): void {
+  /** DC посетителя → Channel для движка туннеля. Ответ на запрос уходит через тот же
+   *  Channel, на котором запрос пришёл, — так запрос и остаётся на своём соединении */
+  private wireChannel(vid: string, s: Session, link: Link, dc: NdcDataChannel): void {
     if (!s.opened) {
       s.opened = true;
-      this.cbs.outcome(vid, true, 'connected', this.describePair(s.pc) + this.hiddenNote(s), s.sameIp);
+      this.cbs.outcome(vid, true, 'connected', this.describePair(link.pc) + this.hiddenNote(link), s.sameIp);
     }
+    // у добавленных соединений свой ярлык: закрытие одного не трогает запросы соседних
+    const label = link.k ? `p2p:${vid}#${link.k}` : `p2p:${vid}`;
     const chan: Channel = {
       relay: false,
       ctrl: (m) => {
@@ -421,7 +471,7 @@ export class P2pBridge {
           /* ignore */
         }
       },
-      label: () => `p2p:${vid}`,
+      label: () => label,
     };
     // ready() == «буфер не больше половины» — тот же порог, что и у события
     try {
@@ -447,7 +497,7 @@ export class P2pBridge {
       if (f) this.cbs.frame(f.kind, f.rid, f.payload);
     });
     dc.onClosed(() => {
-      s.dcs.delete(dc);
+      link.dcs.delete(dc);
       this.cbs.channelClosed(chan.label());
       this.cbs.stats();
     });
